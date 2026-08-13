@@ -1,0 +1,19 @@
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[project]
+name = "clippr"
+version = "0.1.0"
+description = "A small, memorable FFmpeg wrapper for common video tasks"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Chris" }]
+dependencies = []
+
+[project.scripts]
+clippr = "clippr.cli:main"
+
+[tool.poetry]
+packages = [{ include = "clippr", from = "src" }]
