@@ -769,6 +769,16 @@ def build_command(args: argparse.Namespace) -> tuple[list[str], Path]:
         return video_command(
             input_path, output_path, duration=source_duration - args.duration
         ), output_path
+    if args.command == "take-end":
+        source_duration = probe_duration(input_path)
+        if args.duration > source_duration:
+            raise ClipprError(
+                f"cannot take {format_seconds(args.duration)}s from the end of a "
+                f"{format_seconds(source_duration)}s video"
+            )
+        return video_command(
+            input_path, output_path, start=source_duration - args.duration
+        ), output_path
     if args.command == "slice":
         if args.end <= args.start:
             raise ClipprError("slice end time must be after its start time")
@@ -805,6 +815,10 @@ def create_parser() -> argparse.ArgumentParser:
     trim_end = subparsers.add_parser("trim-end", help="remove the last N seconds")
     add_common_arguments(trim_end)
     trim_end.add_argument("duration", type=parse_time, help="amount to remove")
+
+    take_end = subparsers.add_parser("take-end", help="keep only the last N seconds")
+    add_common_arguments(take_end)
+    take_end.add_argument("duration", type=parse_time, help="amount to keep")
 
     slice_parser = subparsers.add_parser("slice", help="extract a start-to-end slice")
     add_common_arguments(slice_parser)
@@ -886,6 +900,7 @@ def interactive_arguments() -> list[str]:
         "5": "prepend-image",
         "6": "brighten",
         "7": "info",
+        "8": "take-end",
     }
     print("Clippr — choose an operation")
     print("  1. Remove the beginning of a video")
@@ -895,9 +910,10 @@ def interactive_arguments() -> list[str]:
     print("  5. Prepend an image title card to a video")
     print("  6. Brighten a video")
     print("  7. Show video information")
+    print("  8. Keep only the end of a video")
     operation = choices.get(input("Selection: ").strip())
     if operation is None:
-        raise ClipprError("selection must be 1, 2, 3, 4, 5, 6, or 7")
+        raise ClipprError("selection must be 1, 2, 3, 4, 5, 6, 7, or 8")
     if operation == "prepend-image":
         video = input("Video file: ").strip()
         image = input("Title image: ").strip()
@@ -914,6 +930,8 @@ def interactive_arguments() -> list[str]:
     arguments = [operation, path]
     if operation in {"trim-start", "trim-end"}:
         arguments.append(input("Amount to remove (seconds or HH:MM:SS): ").strip())
+    elif operation == "take-end":
+        arguments.append(input("Amount to keep (seconds or HH:MM:SS): ").strip())
     elif operation == "slice":
         arguments.extend([
             input("Start time: ").strip(),
@@ -938,7 +956,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = create_parser().parse_args(arguments)
 
         required_tools = ["ffprobe"] if args.command == "info" else ["ffmpeg"]
-        if args.command in {"trim-end", "prepend-image", "brighten"}:
+        if args.command in {"trim-end", "take-end", "prepend-image", "brighten"}:
             required_tools.append("ffprobe")
         missing = [tool for tool in required_tools if shutil.which(tool) is None]
         dry_run = getattr(args, "dry_run", False)

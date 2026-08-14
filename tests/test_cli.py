@@ -391,6 +391,30 @@ class CommandTests(unittest.TestCase):
             command, _ = build_command(args)
             self.assertEqual(command[command.index("-t") + 1], "87.5")
 
+    @patch("clippr.cli.probe_duration", return_value=114.53)
+    def test_take_end_calculates_start_from_exact_duration(self, _probe):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "clip.mov"
+            source.touch()
+            args = argparse.Namespace(
+                command="take-end", input=source, output=None, duration=5.0
+            )
+            command, output = build_command(args)
+            self.assertEqual(command[command.index("-ss") + 1], "109.53")
+            self.assertNotIn("-t", command)
+            self.assertEqual(output.name, "clip_take_end.mp4")
+
+    @patch("clippr.cli.probe_duration", return_value=4.5)
+    def test_take_end_rejects_duration_longer_than_video(self, _probe):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "clip.mov"
+            source.touch()
+            args = argparse.Namespace(
+                command="take-end", input=source, output=None, duration=5.0
+            )
+            with self.assertRaisesRegex(ClipprError, "cannot take 5s"):
+                build_command(args)
+
 
 if __name__ == "__main__":
     unittest.main()

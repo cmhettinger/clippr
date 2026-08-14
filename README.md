@@ -13,6 +13,7 @@ interactive menu for the same operations.
 ```sh
 clippr trim-start "vacation video.mov" 5
 clippr trim-end "vacation video.mov" 00:00:12.5
+clippr take-end "vacation video.mov" 5
 clippr slice "vacation video.mov" 01:10 01:45
 clippr image-to-video "title card.png"
 clippr image-to-video "title card.png" 8
@@ -26,18 +27,62 @@ clippr info "vacation video.mp4" --json
 
 Times may be whole or fractional seconds, `MM:SS`, or `HH:MM:SS`. For example,
 `1.54`, `00:01.54`, and `01:02:03.5` are all accepted. Fractional values work
-with `trim-start`, `trim-end`, both `slice` timestamps, `image-to-video`
-duration, and `prepend-image` title duration. Clippr passes times to FFmpeg with
-millisecond precision. Add `--dry-run` to inspect a command without executing
-it, or `--output path.mp4` to choose an output path.
+with `trim-start`, `trim-end`, `take-end`, both `slice` timestamps,
+`image-to-video` duration, and `prepend-image` title duration. Clippr passes
+times to FFmpeg with millisecond precision. Add `--dry-run` to inspect a command
+without executing it, or `--output path.mp4` to choose an output path.
 
 ```sh
 clippr trim-start "vacation video.mov" 1.54
 clippr trim-end "vacation video.mov" 2.75
+clippr take-end "vacation video.mov" 5.25
 clippr slice "vacation video.mov" 00:01.25 00:06.8
 clippr image-to-video "title card.png" 4.5
 clippr prepend-image "vacation video.mov" "title card.png" 3.25
 ```
+
+### Trim semantics
+
+The duration passed to either trim command is the amount to remove:
+
+- `trim-start VIDEO X` removes the first `X` seconds and keeps everything after
+  that point. For a 60-second video, `trim-start VIDEO 5` keeps approximately
+  seconds 5–60 and produces a roughly 55-second video.
+- `trim-end VIDEO X` keeps the video from its original beginning and removes the
+  final `X` seconds. For a 60-second video, `trim-end VIDEO 5` keeps approximately
+  seconds 0–55 and produces a roughly 55-second video.
+
+For `trim-end`, `X` is the amount removed from the end, not an output end
+timestamp.
+
+### Taking the beginning or end
+
+To keep only the first `X` seconds, use `slice` from zero to `X`:
+
+```sh
+clippr slice VIDEO 0 5
+```
+
+To keep only the last `X` seconds, use `take-end`. Clippr probes the exact video
+duration and calculates the starting point automatically:
+
+```sh
+clippr take-end VIDEO 5
+```
+
+For example, a video lasting 1 minute 54.53 seconds is 114.53 seconds long. Its
+final five seconds begin at `114.53 - 5 = 109.53` seconds, or `1:49.53`:
+
+```sh
+clippr take-end VIDEO 5
+
+# Equivalent manual slices:
+clippr slice VIDEO 109.53 114.53
+clippr slice VIDEO 01:49.53 01:54.53
+```
+
+`take-end` performs that duration lookup and subtraction for you, which avoids
+rounding mistakes and manual arithmetic.
 
 ## Install and run
 
@@ -99,6 +144,15 @@ Extract a middle slice (Clippr calculates `END - START`):
 
 ```sh
 ffmpeg -hide_banner -n -i INPUT -ss START -t END_MINUS_START \
+  -map 0:v:0 -map '0:a?' -c:v libx264 -preset medium -crf 18 \
+  -c:a copy -movflags +faststart OUTPUT.mp4
+```
+
+Keep only the last N seconds (Clippr calculates `DURATION - N` as the start):
+
+```sh
+ffprobe -v error -show_entries format=duration -of json INPUT
+ffmpeg -hide_banner -n -i INPUT -ss DURATION_MINUS_N \
   -map 0:v:0 -map '0:a?' -c:v libx264 -preset medium -crf 18 \
   -c:a copy -movflags +faststart OUTPUT.mp4
 ```
