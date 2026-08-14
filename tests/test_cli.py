@@ -1,6 +1,9 @@
 import argparse
+import io
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,12 +15,15 @@ from clippr.cli import (
     build_command,
     can_stream_copy_prepend,
     create_parser,
+    format_duration,
+    info_as_json,
     image_command,
     main,
     matching_title_command,
     parse_time,
     parse_timestamp,
     prepend_fallback_command,
+    render_info,
     safe_output,
     video_command,
 )
@@ -57,6 +63,107 @@ class NamingTests(unittest.TestCase):
             source.touch()
             with self.assertRaises(ClipprError):
                 safe_output(source, "slice", source)
+
+
+class InfoTests(unittest.TestCase):
+    INFO = {
+        "format": {
+            "duration": "64.000000",
+            "format_long_name": "QuickTime / MOV",
+            "bit_rate": "5000000",
+        },
+        "streams": [
+            {
+                "codec_type": "video", "codec_name": "h264",
+                "codec_long_name": "H.264 / AVC", "profile": "High",
+                "width": 1920, "height": 1080, "avg_frame_rate": "30000/1001",
+                "pix_fmt": "yuv420p", "bit_rate": "4800000",
+                "color_space": "bt709", "color_primaries": "bt709",
+                "color_transfer": "bt709", "color_range": "tv",
+            },
+            {
+                "codec_type": "audio", "codec_name": "aac",
+                "codec_long_name": "AAC", "profile": "LC", "channels": 2,
+                "channel_layout": "stereo", "sample_rate": "48000",
+                "bit_rate": "192000", "tags": {"language": "eng"},
+            },
+            {
+                "codec_type": "data", "codec_tag_string": "mebx",
+                "tags": {"handler_name": "Core Media Metadata"},
+            },
+            {
+                "codec_type": "data", "codec_tag_string": "mebx",
+                "tags": {"handler_name": "Core Media Metadata"},
+            },
+        ],
+    }
+
+    def test_duration_has_seconds_and_compact_form(self):
+        self.assertEqual(format_duration(64), "64s (1m4s)")
+        self.assertEqual(format_duration(3664.5), "3664.5s (1h1m4.5s)")
+
+    def test_info_report_is_human_readable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "match.mp4"
+            source.write_bytes(b"x" * 2048)
+            report = render_info(source, self.INFO)
+        self.assertIn("Duration:      64s (1m4s)", report)
+        self.assertIn("Size:          2.0 KiB (2,048 bytes)", report)
+        self.assertIn("Resolution:    1920 × 1080", report)
+        self.assertIn("Frame rate:    29.97 fps", report)
+        self.assertIn("Channels:      stereo (2 channels)", report)
+        self.assertIn("Sample rate:   48 kHz", report)
+        self.assertIn("2 × Apple Core Media Metadata (mebx)", report)
+
+    def test_json_info_is_structured_and_keeps_numeric_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "match.mp4"
+            source.write_bytes(b"x" * 2048)
+            result = info_as_json(source, self.INFO)
+        self.assertEqual(result["file"]["duration_seconds"], 64.0)
+        self.assertEqual(result["file"]["duration_display"], "64s (1m4s)")
+        self.assertEqual(result["file"]["size_bytes"], 2048)
+        self.assertAlmostEqual(result["video"][0]["frame_rate"], 29.97003, places=4)
+        self.assertEqual(result["audio"][0]["sample_rate_hz"], 48000)
+        self.assertEqual(result["metadata"][0]["count"], 2)
+        self.assertEqual(
+            result["metadata"][0]["description"], "Apple Core Media Metadata"
+        )
+
+    def test_info_reports_missing_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "silent.mp4"
+            source.touch()
+            report = render_info(
+                source, {**self.INFO, "streams": [self.INFO["streams"][0]]}
+            )
+        self.assertIn("\nAudio\n  None", report)
+
+    @patch("clippr.cli.shutil.which", return_value="/usr/bin/ffprobe")
+    def test_info_command_prints_report(self, _which):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "match.mp4"
+            source.touch()
+            output = io.StringIO()
+            with patch("clippr.cli.probe_file_info", return_value=self.INFO):
+                with redirect_stdout(output):
+                    result = main(["info", str(source)])
+        self.assertEqual(result, 0)
+        self.assertIn("Media information", output.getvalue())
+        self.assertIn("Duration:      64s (1m4s)", output.getvalue())
+
+    @patch("clippr.cli.shutil.which", return_value="/usr/bin/ffprobe")
+    def test_info_json_command_prints_only_valid_json(self, _which):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "match.mp4"
+            source.touch()
+            output = io.StringIO()
+            with patch("clippr.cli.probe_file_info", return_value=self.INFO):
+                with redirect_stdout(output):
+                    result = main(["info", str(source), "--json"])
+        parsed = json.loads(output.getvalue())
+        self.assertEqual(result, 0)
+        self.assertEqual(parsed["file"]["duration_seconds"], 64.0)
 
 
 class CommandTests(unittest.TestCase):

@@ -97,6 +97,57 @@ def format_seconds(seconds: float) -> str:
     return f"{seconds:.3f}".rstrip("0").rstrip(".")
 
 
+def format_duration(seconds: float) -> str:
+    """Show duration as total seconds plus a compact clock-like form."""
+    seconds_text = f"{format_seconds(seconds)}s"
+    hours = int(seconds // 3600)
+    minutes = int(seconds % 3600 // 60)
+    remaining = seconds - (hours * 3600) - (minutes * 60)
+    remaining_text = f"{format_seconds(remaining)}s"
+    if hours:
+        compact = f"{hours}h{minutes}m{remaining_text}"
+    elif minutes:
+        compact = f"{minutes}m{remaining_text}"
+    else:
+        compact = remaining_text
+    return seconds_text if compact == seconds_text else f"{seconds_text} ({compact})"
+
+
+def format_file_size(size: int) -> str:
+    units = ("bytes", "KiB", "MiB", "GiB", "TiB")
+    value = float(size)
+    unit = units[0]
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            break
+        value /= 1024
+    if unit == "bytes":
+        return f"{size:,} bytes"
+    return f"{value:.1f} {unit} ({size:,} bytes)"
+
+
+def format_bitrate(value: str | int | None) -> str | None:
+    try:
+        bits = int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if bits <= 0:
+        return None
+    if bits >= 1_000_000:
+        return f"{bits / 1_000_000:.2f} Mb/s"
+    return f"{bits / 1_000:.0f} kb/s"
+
+
+def format_frame_rate(value: str | None) -> str | None:
+    try:
+        rate = Fraction(value) if value else Fraction(0)
+    except (ValueError, ZeroDivisionError):
+        return None
+    if rate <= 0:
+        return None
+    return f"{float(rate):.3f}".rstrip("0").rstrip(".") + " fps"
+
+
 def require_input(path: Path) -> Path:
     resolved = path.expanduser().resolve()
     if not resolved.is_file():
@@ -187,6 +238,260 @@ def probe_media(input_path: Path) -> dict:
         "height": height,
         "frame_rate": frame_rate,
     }
+
+
+def probe_file_info(input_path: Path) -> dict:
+    command = [
+        "ffprobe", "-v", "error", "-show_format", "-show_streams",
+        "-of", "json", str(input_path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        data = json.loads(result.stdout)
+    except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+        detail = getattr(error, "stderr", "").strip()
+        raise ClipprError(
+            f"could not inspect media{': ' + detail if detail else ''}"
+        ) from error
+    if not isinstance(data.get("format"), dict) or not isinstance(
+        data.get("streams"), list
+    ):
+        raise ClipprError("could not inspect media: ffprobe returned incomplete data")
+    return data
+
+
+def info_line(label: str, value: object | None) -> str | None:
+    if value in (None, "", "unknown", "N/A"):
+        return None
+    return f"  {label + ':':<14} {value}"
+
+
+def stream_codec(stream: dict) -> str | None:
+    name, long_name = stream.get("codec_name"), stream.get("codec_long_name")
+    if long_name and name:
+        return f"{long_name} ({name})"
+    return long_name or name
+
+
+def numeric_value(value: object, kind=float):
+    try:
+        return kind(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def frame_rate_value(value: str | None) -> float | None:
+    try:
+        rate = Fraction(value) if value else Fraction(0)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return float(rate) if rate > 0 else None
+
+
+def grouped_other_streams(streams: list[dict]) -> list[dict]:
+    groups: dict[tuple, dict] = {}
+    for stream in streams:
+        stream_type = stream.get("codec_type") or "other"
+        codec_tag = stream.get("codec_tag_string")
+        handler = (stream.get("tags") or {}).get("handler_name")
+        codec = stream.get("codec_name")
+        if codec_tag == "mebx" and handler == "Core Media Metadata":
+            description = "Apple Core Media Metadata"
+        else:
+            description = handler or stream.get("codec_long_name") or codec or stream_type
+        key = (stream_type, description, codec_tag, codec)
+        if key not in groups:
+            groups[key] = {
+                "type": stream_type,
+                "description": description,
+                "codec": codec,
+                "codec_tag": codec_tag,
+                "count": 0,
+            }
+        groups[key]["count"] += 1
+    return list(groups.values())
+
+
+def info_as_json(input_path: Path, data: dict) -> dict:
+    metadata = data["format"]
+    streams = data["streams"]
+    duration = numeric_value(metadata.get("duration"))
+    size = input_path.stat().st_size
+    result = {
+        "file": {
+            "name": input_path.name,
+            "path": str(input_path),
+            "size_bytes": size,
+            "size_display": format_file_size(size),
+            "duration_seconds": duration,
+            "duration_display": format_duration(duration) if duration is not None else None,
+            "container": metadata.get("format_long_name") or metadata.get("format_name"),
+            "bitrate_bps": numeric_value(metadata.get("bit_rate"), int),
+            "bitrate_display": format_bitrate(metadata.get("bit_rate")),
+        },
+        "video": [],
+        "audio": [],
+        "metadata": [],
+        "other_streams": [],
+    }
+    for stream in streams:
+        stream_type = stream.get("codec_type")
+        if stream_type == "video":
+            rate_text = stream.get("avg_frame_rate") or stream.get("r_frame_rate")
+            color = {
+                name: stream.get(source)
+                for name, source in (
+                    ("space", "color_space"), ("primaries", "color_primaries"),
+                    ("transfer", "color_transfer"), ("range", "color_range"),
+                )
+                if stream.get(source) not in (None, "unknown", "N/A")
+            }
+            result["video"].append({
+                "index": stream.get("index"),
+                "codec": stream.get("codec_name"),
+                "codec_description": stream.get("codec_long_name"),
+                "profile": stream.get("profile"),
+                "width": stream.get("width"),
+                "height": stream.get("height"),
+                "frame_rate": frame_rate_value(rate_text),
+                "frame_rate_display": format_frame_rate(rate_text),
+                "pixel_format": stream.get("pix_fmt"),
+                "bitrate_bps": numeric_value(stream.get("bit_rate"), int),
+                "bitrate_display": format_bitrate(stream.get("bit_rate")),
+                "color": color or None,
+            })
+        elif stream_type == "audio":
+            language = (stream.get("tags") or {}).get("language")
+            result["audio"].append({
+                "index": stream.get("index"),
+                "codec": stream.get("codec_name"),
+                "codec_description": stream.get("codec_long_name"),
+                "profile": stream.get("profile"),
+                "channels": stream.get("channels"),
+                "channel_layout": stream.get("channel_layout"),
+                "sample_rate_hz": numeric_value(stream.get("sample_rate"), int),
+                "bitrate_bps": numeric_value(stream.get("bit_rate"), int),
+                "bitrate_display": format_bitrate(stream.get("bit_rate")),
+                "language": None if language == "und" else language,
+            })
+    others = [
+        stream for stream in streams
+        if stream.get("codec_type") not in {"video", "audio"}
+    ]
+    for group in grouped_other_streams(others):
+        destination = "metadata" if group["type"] == "data" else "other_streams"
+        result[destination].append(group)
+    return result
+
+
+def render_info(input_path: Path, data: dict) -> str:
+    metadata = data["format"]
+    streams = data["streams"]
+    try:
+        duration = float(metadata.get("duration"))
+    except (TypeError, ValueError):
+        duration = None
+
+    lines = ["Media information", "", "File"]
+    file_values = [
+        ("Name", input_path.name),
+        ("Path", str(input_path)),
+        ("Size", format_file_size(input_path.stat().st_size)),
+        ("Duration", format_duration(duration) if duration is not None else "Unknown"),
+        ("Container", metadata.get("format_long_name") or metadata.get("format_name")),
+        ("Bitrate", format_bitrate(metadata.get("bit_rate"))),
+    ]
+    lines.extend(line for label, value in file_values if (line := info_line(label, value)))
+
+    video_streams = [stream for stream in streams if stream.get("codec_type") == "video"]
+    audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    other_streams = [
+        stream for stream in streams
+        if stream.get("codec_type") not in {"video", "audio"}
+    ]
+
+    for index, stream in enumerate(video_streams, 1):
+        title = "Video" if len(video_streams) == 1 else f"Video {index}"
+        lines.extend(["", title])
+        width, height = stream.get("width"), stream.get("height")
+        resolution = f"{width} × {height}" if width and height else None
+        rate = stream.get("avg_frame_rate") or stream.get("r_frame_rate")
+        color = ", ".join(
+            str(value) for value in (
+                stream.get("color_space"), stream.get("color_primaries"),
+                stream.get("color_transfer"), stream.get("color_range"),
+            ) if value not in (None, "unknown", "N/A")
+        ) or None
+        values = [
+            ("Codec", stream_codec(stream)),
+            ("Profile", stream.get("profile")),
+            ("Resolution", resolution),
+            ("Frame rate", format_frame_rate(rate)),
+            ("Pixel format", stream.get("pix_fmt")),
+            ("Bitrate", format_bitrate(stream.get("bit_rate"))),
+            ("Color", color),
+        ]
+        lines.extend(line for label, value in values if (line := info_line(label, value)))
+
+    if not video_streams:
+        lines.extend(["", "Video", "  None"])
+
+    for index, stream in enumerate(audio_streams, 1):
+        title = "Audio" if len(audio_streams) == 1 else f"Audio {index}"
+        lines.extend(["", title])
+        sample_rate = stream.get("sample_rate")
+        try:
+            sample_rate_text = f"{int(sample_rate) / 1000:g} kHz"
+        except (TypeError, ValueError):
+            sample_rate_text = None
+        layout = stream.get("channel_layout")
+        channels = stream.get("channels")
+        channel_text = layout
+        if channels and layout:
+            noun = "channel" if channels == 1 else "channels"
+            channel_text = f"{layout} ({channels} {noun})"
+        elif channels:
+            noun = "channel" if channels == 1 else "channels"
+            channel_text = f"{channels} {noun}"
+        language = (stream.get("tags") or {}).get("language")
+        if language == "und":
+            language = None
+        values = [
+            ("Codec", stream_codec(stream)),
+            ("Profile", stream.get("profile")),
+            ("Channels", channel_text),
+            ("Sample rate", sample_rate_text),
+            ("Bitrate", format_bitrate(stream.get("bit_rate"))),
+            ("Language", language),
+        ]
+        lines.extend(line for label, value in values if (line := info_line(label, value)))
+
+    if not audio_streams:
+        lines.extend(["", "Audio", "  None"])
+    groups = grouped_other_streams(other_streams)
+    metadata_groups = [group for group in groups if group["type"] == "data"]
+    remaining_groups = [group for group in groups if group["type"] != "data"]
+    if metadata_groups:
+        lines.extend(["", "Metadata"])
+        for group in metadata_groups:
+            tag = f" ({group['codec_tag']})" if group["codec_tag"] else ""
+            lines.append(f"  {group['count']} × {group['description']}{tag}")
+    if remaining_groups:
+        lines.extend(["", "Other streams"])
+        for group in remaining_groups:
+            tag = f" ({group['codec_tag']})" if group["codec_tag"] else ""
+            lines.append(f"  {group['count']} × {group['description']}{tag}")
+    return "\n".join(lines)
+
+
+def run_info(args: argparse.Namespace) -> int:
+    input_path = require_input(args.input)
+    data = probe_file_info(input_path)
+    if args.json:
+        print(json.dumps(info_as_json(input_path, data), indent=2, ensure_ascii=False))
+    else:
+        print(render_info(input_path, data))
+    return 0
 
 
 def video_command(
@@ -561,6 +866,14 @@ def create_parser() -> argparse.ArgumentParser:
         "--denoise", action=argparse.BooleanOptionalAction, default=None,
         help="enable or disable hqdn3d denoising for the selected preset",
     )
+
+    info = subparsers.add_parser(
+        "info", help="show human-readable information about a media file"
+    )
+    info.add_argument("input", type=Path, help="media file to inspect")
+    info.add_argument(
+        "--json", action="store_true", help="write structured JSON to stdout"
+    )
     return parser
 
 
@@ -572,6 +885,7 @@ def interactive_arguments() -> list[str]:
         "4": "image-to-video",
         "5": "prepend-image",
         "6": "brighten",
+        "7": "info",
     }
     print("Clippr — choose an operation")
     print("  1. Remove the beginning of a video")
@@ -580,9 +894,10 @@ def interactive_arguments() -> list[str]:
     print("  4. Turn an image into a video")
     print("  5. Prepend an image title card to a video")
     print("  6. Brighten a video")
+    print("  7. Show video information")
     operation = choices.get(input("Selection: ").strip())
     if operation is None:
-        raise ClipprError("selection must be 1, 2, 3, 4, 5, or 6")
+        raise ClipprError("selection must be 1, 2, 3, 4, 5, 6, or 7")
     if operation == "prepend-image":
         video = input("Video file: ").strip()
         image = input("Title image: ").strip()
@@ -622,12 +937,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments = interactive_arguments()
         args = create_parser().parse_args(arguments)
 
-        required_tools = ["ffmpeg"]
+        required_tools = ["ffprobe"] if args.command == "info" else ["ffmpeg"]
         if args.command in {"trim-end", "prepend-image", "brighten"}:
             required_tools.append("ffprobe")
         missing = [tool for tool in required_tools if shutil.which(tool) is None]
+        dry_run = getattr(args, "dry_run", False)
         if missing and (
-            not args.dry_run or args.command in {"prepend-image", "brighten"}
+            not dry_run or args.command in {"prepend-image", "brighten"}
         ):
             raise ClipprError(
                 f"missing {', '.join(missing)}. Install FFmpeg with: brew install ffmpeg"
@@ -635,10 +951,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "prepend-image":
             return run_prepend_image(args)
+        if args.command == "info":
+            return run_info(args)
 
         command, output_path = build_command(args)
         print_command(command)
-        if args.dry_run:
+        if dry_run:
             return 0
         print("\nRunning FFmpeg…", flush=True)
         result = subprocess.run(command)

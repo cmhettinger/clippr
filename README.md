@@ -4,7 +4,7 @@ Clippr is a small macOS-friendly wrapper around FFmpeg for a handful of common
 video operations. It favors memorable commands, accurate cuts, safe filenames,
 and visible FFmpeg commands over a large set of options.
 
-## First-version interface
+## Command summary
 
 The primary interface uses subcommands, so it works naturally from a directory
 containing your media. Running `clippr` with no arguments opens a small
@@ -20,10 +20,24 @@ clippr prepend-image "vacation video.mov" "title card.png"
 clippr prepend-image "vacation video.mov" "title card.png" 8
 clippr brighten "evening game.mov"
 clippr brighten "dark game.mov" strong
+clippr info "vacation video.mp4"
+clippr info "vacation video.mp4" --json
 ```
 
-Times may be seconds, `MM:SS`, or `HH:MM:SS`. Add `--dry-run` to inspect a
-command without executing it, or `--output path.mp4` to choose an output path.
+Times may be whole or fractional seconds, `MM:SS`, or `HH:MM:SS`. For example,
+`1.54`, `00:01.54`, and `01:02:03.5` are all accepted. Fractional values work
+with `trim-start`, `trim-end`, both `slice` timestamps, `image-to-video`
+duration, and `prepend-image` title duration. Clippr passes times to FFmpeg with
+millisecond precision. Add `--dry-run` to inspect a command without executing
+it, or `--output path.mp4` to choose an output path.
+
+```sh
+clippr trim-start "vacation video.mov" 1.54
+clippr trim-end "vacation video.mov" 2.75
+clippr slice "vacation video.mov" 00:01.25 00:06.8
+clippr image-to-video "title card.png" 4.5
+clippr prepend-image "vacation video.mov" "title card.png" 3.25
+```
 
 ## Install and run
 
@@ -154,6 +168,31 @@ when possible, with an automatic AAC 256 kbps fallback. Clippr rejects detected
 PQ or HLG HDR input because it requires color-managed tone mapping rather than
 these SDR adjustments. Default output names include the preset, such as
 `game_brighten_balanced.mp4`.
+
+Inspect a media file with human-readable output or structured JSON:
+
+```sh
+clippr info INPUT_VIDEO
+clippr info INPUT_VIDEO --json
+clippr info INPUT_VIDEO --json > video-info.json
+```
+
+Clippr collects the source information with this read-only FFprobe recipe and
+then formats the result for humans or JSON consumers:
+
+```sh
+ffprobe -v error -show_format -show_streams -of json INPUT_VIDEO
+```
+
+The report emphasizes duration in both total seconds and compact form—for
+example, `64s (1m4s)`—and includes the file path and size, container, overall
+bitrate, video codec and profile, resolution, frame rate, pixel format, color
+metadata, and audio codec, channel layout, sample rate, bitrate, and language
+when available. Multiple video or audio streams are listed separately, and
+missing audio is reported clearly. Apple Core Media metadata tracks are grouped
+and labeled rather than shown as generic data streams. The `--json` form writes
+the same normalized information as structured JSON to stdout, including numeric
+byte, duration, bitrate, frame-rate, and sample-rate values suitable for scripts.
 
 ## Development
 
