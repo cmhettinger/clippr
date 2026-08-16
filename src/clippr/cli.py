@@ -629,6 +629,98 @@ def concat_copy_command(manifest_path: Path, output_path: Path) -> list[str]:
     ]
 
 
+def assemble_command(
+    input_paths: Sequence[Path], output_path: Path, media: Sequence[dict]
+) -> list[str]:
+    """Build a normalized concat command that retains each clip's audio."""
+    command = ["ffmpeg", "-hide_banner", "-n"]
+    for input_path in input_paths:
+        command.extend(["-i", str(input_path)])
+
+    filters = []
+    concat_inputs = []
+    for index, details in enumerate(media):
+        filters.append(
+            f"[{index}:v:0]setsar=1,format=yuv420p,"
+            f"setpts=PTS-STARTPTS[v{index}]"
+        )
+        if details["audio"]:
+            filters.append(
+                f"[{index}:a:0]aresample=48000,"
+                "aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"asetpts=PTS-STARTPTS[a{index}]"
+            )
+        else:
+            filters.append(
+                "anullsrc=channel_layout=stereo:sample_rate=48000,"
+                f"atrim=duration={format_seconds(details['duration'])},"
+                f"asetpts=PTS-STARTPTS[a{index}]"
+            )
+        concat_inputs.append(f"[v{index}][a{index}]")
+
+    filters.append(
+        "".join(concat_inputs)
+        + f"concat=n={len(input_paths)}:v=1:a=1[outv][outa]"
+    )
+    command.extend([
+        "-filter_complex", ";".join(filters),
+        "-map", "[outv]", "-map", "[outa]",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k",
+        "-movflags", "+faststart", str(output_path),
+    ])
+    return command
+
+
+def run_assemble(args: argparse.Namespace) -> int:
+    directory = Path.cwd().resolve()
+    output_path = directory / "combined.mp4"
+    if output_path.exists():
+        raise ClipprError(f"output already exists: {output_path}")
+
+    input_paths = sorted(
+        (path.resolve() for path in directory.glob("*.mp4") if path.is_file()),
+        key=lambda path: path.name,
+    )
+    if not input_paths:
+        raise ClipprError(f"no .mp4 files found in: {directory}")
+
+    media = [probe_media(path) for path in input_paths]
+    expected = (media[0]["width"], media[0]["height"])
+    mismatches = [
+        (path, details["width"], details["height"])
+        for path, details in zip(input_paths, media)
+        if (details["width"], details["height"]) != expected
+    ]
+    if mismatches:
+        mismatch_text = ", ".join(
+            f"{path.name} ({width}x{height})"
+            for path, width, height in mismatches
+        )
+        raise ClipprError(
+            f"all clips must have the same dimensions; expected "
+            f"{expected[0]}x{expected[1]}, but found {mismatch_text}"
+        )
+
+    command = assemble_command(input_paths, output_path, media)
+    print("Clips (in assembly order):")
+    for path in input_paths:
+        print(f"  {path.name}")
+    print_command(command)
+    if args.dry_run:
+        return 0
+
+    print("\nRunning FFmpeg…", flush=True)
+    result = subprocess.run(command)
+    if result.returncode != 0:
+        raise ClipprError(
+            f"FFmpeg failed with exit code {result.returncode}. "
+            "Review its output above for details."
+        )
+    print(f"\nDone: {output_path}")
+    return 0
+
+
 def prepend_fallback_command(
     video_path: Path,
     image_path: Path,
@@ -805,6 +897,10 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clippr",
         description="Simple, accurate FFmpeg operations with safe output naming.",
+        epilog=(
+            "For detailed help with a subcommand, run: clippr help COMMAND "
+            "(for example: clippr help assemble)"
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -888,7 +984,36 @@ def create_parser() -> argparse.ArgumentParser:
     info.add_argument(
         "--json", action="store_true", help="write structured JSON to stdout"
     )
+
+    assemble = subparsers.add_parser(
+        "assemble", help="combine all .mp4 clips in the current directory"
+    )
+    assemble.add_argument(
+        "--dry-run", action="store_true", help="print the command without running it"
+    )
+
+    help_parser = subparsers.add_parser(
+        "help", help="show all commands or detailed help for one command"
+    )
+    help_parser.add_argument(
+        "topic", nargs="?", choices=sorted(subparsers.choices), metavar="COMMAND",
+        help="command to show detailed usage for",
+    )
     return parser
+
+
+def run_help(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.topic is None:
+        parser.print_help()
+        return 0
+
+    subparsers = next(
+        action
+        for action in parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    subparsers.choices[args.topic].print_help()
+    return 0
 
 
 def interactive_arguments() -> list[str]:
@@ -901,6 +1026,7 @@ def interactive_arguments() -> list[str]:
         "6": "brighten",
         "7": "info",
         "8": "take-end",
+        "9": "assemble",
     }
     print("Clippr — choose an operation")
     print("  1. Remove the beginning of a video")
@@ -911,9 +1037,10 @@ def interactive_arguments() -> list[str]:
     print("  6. Brighten a video")
     print("  7. Show video information")
     print("  8. Keep only the end of a video")
+    print("  9. Assemble all MP4 clips in this directory")
     operation = choices.get(input("Selection: ").strip())
     if operation is None:
-        raise ClipprError("selection must be 1, 2, 3, 4, 5, 6, 7, or 8")
+        raise ClipprError("selection must be 1, 2, 3, 4, 5, 6, 7, 8, or 9")
     if operation == "prepend-image":
         video = input("Video file: ").strip()
         image = input("Title image: ").strip()
@@ -924,6 +1051,8 @@ def interactive_arguments() -> list[str]:
         if duration:
             arguments.append(duration)
         return arguments
+    if operation == "assemble":
+        return [operation]
     path = input("Input file: ").strip()
     if not path:
         raise ClipprError("input file cannot be empty")
@@ -953,10 +1082,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if not arguments and sys.stdin.isatty():
             arguments = interactive_arguments()
-        args = create_parser().parse_args(arguments)
+        parser = create_parser()
+        args = parser.parse_args(arguments)
+
+        if args.command == "help":
+            return run_help(args, parser)
 
         required_tools = ["ffprobe"] if args.command == "info" else ["ffmpeg"]
-        if args.command in {"trim-end", "take-end", "prepend-image", "brighten"}:
+        if args.command in {
+            "trim-end", "take-end", "prepend-image", "brighten", "assemble"
+        }:
             required_tools.append("ffprobe")
         missing = [tool for tool in required_tools if shutil.which(tool) is None]
         dry_run = getattr(args, "dry_run", False)
@@ -969,6 +1104,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "prepend-image":
             return run_prepend_image(args)
+        if args.command == "assemble":
+            return run_assemble(args)
         if args.command == "info":
             return run_info(args)
 

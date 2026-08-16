@@ -23,7 +23,14 @@ clippr brighten "evening game.mov"
 clippr brighten "dark game.mov" strong
 clippr info "vacation video.mp4"
 clippr info "vacation video.mp4" --json
+clippr assemble
+clippr help
+clippr help assemble
 ```
+
+Use `clippr help` to show every available command and the top-level usage. Use
+`clippr help COMMAND` for the full arguments and options of one command, such as
+`clippr help slice` or `clippr help brighten`.
 
 Times may be whole or fractional seconds, `MM:SS`, or `HH:MM:SS`. For example,
 `1.54`, `00:01.54`, and `01:02:03.5` are all accepted. Fractional values work
@@ -116,6 +123,42 @@ clippr trim-start "vacation video.mp4" 5
 Output defaults to a descriptive `.mp4` alongside the input, such as
 `vacation video_trim_start.mp4`. If that name exists, Clippr adds `_2`, `_3`, and
 so on. Explicit output paths must not exist.
+
+### Assembling a directory of clips
+
+Run `assemble` from a directory containing `.mp4` clips:
+
+```sh
+clippr assemble
+```
+
+Clippr sorts the filenames in the same ascending order shown by a normal
+`ls -l *.mp4`, checks every clip before starting, and rejects clips whose video
+dimensions differ. It combines their video and audio into `combined.mp4`, using
+H.264 video at CRF 18 and AAC audio at 256 kbps. A clip without an audio stream
+gets silence for its duration so the following clips remain synchronized. If
+`combined.mp4` already exists, Clippr stops without overwriting it. Use
+`clippr assemble --dry-run` to inspect the input order and FFmpeg command.
+
+### Getting command help
+
+Show the complete command list and top-level usage with:
+
+```sh
+clippr help
+```
+
+The bottom of that output points to the detailed-help form. Pass any subcommand
+name to see its positional arguments, options, and usage:
+
+```sh
+clippr help assemble
+clippr help slice
+clippr help brighten
+```
+
+The standard `clippr --help` and `clippr COMMAND --help` forms remain available
+as well. Help commands do not require FFmpeg or FFprobe to be installed.
 
 ## Exact FFmpeg recipes
 

@@ -3,7 +3,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,6 +11,7 @@ from unittest.mock import patch
 from clippr.cli import (
     ClipprError,
     aac_fallback_command,
+    assemble_command,
     brighten_filter,
     build_command,
     can_stream_copy_prepend,
@@ -414,6 +415,127 @@ class CommandTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ClipprError, "cannot take 5s"):
                 build_command(args)
+
+
+class AssembleTests(unittest.TestCase):
+    MEDIA = {
+        "duration": 10.0,
+        "width": 1920,
+        "height": 1080,
+        "frame_rate": "30/1",
+        "video": {"codec_name": "h264", "pix_fmt": "yuv420p"},
+        "audio": {
+            "codec_name": "aac", "sample_rate": "48000",
+            "channel_layout": "stereo", "channels": 2,
+        },
+    }
+
+    def test_command_combines_video_and_audio(self):
+        media = [self.MEDIA, {**self.MEDIA, "duration": 4.5, "audio": None}]
+        command = assemble_command(
+            [Path("a.mp4"), Path("b.mp4")], Path("combined.mp4"), media
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        self.assertIn("[0:a:0]aresample=48000", graph)
+        self.assertIn("anullsrc=channel_layout=stereo:sample_rate=48000", graph)
+        self.assertIn("atrim=duration=4.5", graph)
+        self.assertIn("concat=n=2:v=1:a=1[outv][outa]", graph)
+        self.assertEqual(command[command.index("-c:a") + 1], "aac")
+
+    @patch("clippr.cli.shutil.which", return_value="/usr/bin/tool")
+    def test_assemble_uses_filename_order(self, _which):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "z-last.mp4").touch()
+            (root / "a-first.mp4").touch()
+            commands = []
+
+            def run(command):
+                commands.append(command)
+                return SimpleNamespace(returncode=0)
+
+            with patch("clippr.cli.Path.cwd", return_value=root):
+                with patch("clippr.cli.probe_media", return_value=self.MEDIA):
+                    with patch("clippr.cli.subprocess.run", side_effect=run):
+                        result = main(["assemble"])
+
+        self.assertEqual(result, 0)
+        inputs = [
+            commands[0][index + 1]
+            for index, value in enumerate(commands[0]) if value == "-i"
+        ]
+        self.assertEqual(
+            [Path(value).name for value in inputs],
+            ["a-first.mp4", "z-last.mp4"],
+        )
+        self.assertEqual(Path(commands[0][-1]).name, "combined.mp4")
+
+    @patch("clippr.cli.shutil.which", return_value="/usr/bin/tool")
+    def test_existing_combined_file_stops_before_probe(self, _which):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "clip.mp4").touch()
+            (root / "combined.mp4").touch()
+            errors = io.StringIO()
+            with patch("clippr.cli.Path.cwd", return_value=root):
+                with patch("clippr.cli.probe_media") as probe:
+                    with redirect_stderr(errors):
+                        result = main(["assemble"])
+
+        self.assertEqual(result, 1)
+        probe.assert_not_called()
+        self.assertIn("output already exists", errors.getvalue())
+
+    @patch("clippr.cli.shutil.which", return_value="/usr/bin/tool")
+    def test_dimension_mismatch_stops_before_ffmpeg(self, _which):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.mp4").touch()
+            (root / "b.mp4").touch()
+            different = {**self.MEDIA, "width": 1280, "height": 720}
+            errors = io.StringIO()
+            with patch("clippr.cli.Path.cwd", return_value=root):
+                with patch(
+                    "clippr.cli.probe_media", side_effect=[self.MEDIA, different]
+                ):
+                    with patch("clippr.cli.subprocess.run") as run:
+                        with redirect_stderr(errors):
+                            result = main(["assemble"])
+
+        self.assertEqual(result, 1)
+        run.assert_not_called()
+        self.assertIn("same dimensions", errors.getvalue())
+        self.assertIn("b.mp4 (1280x720)", errors.getvalue())
+
+
+class HelpTests(unittest.TestCase):
+    def test_help_lists_all_commands_and_top_level_usage(self):
+        output = io.StringIO()
+        with patch("clippr.cli.shutil.which") as which:
+            with redirect_stdout(output):
+                result = main(["help"])
+
+        self.assertEqual(result, 0)
+        which.assert_not_called()
+        help_text = output.getvalue()
+        self.assertIn("usage: clippr", help_text)
+        for command in (
+            "trim-start", "trim-end", "take-end", "slice",
+            "image-to-video", "prepend-image", "brighten", "info",
+            "assemble", "help",
+        ):
+            self.assertIn(command, help_text)
+        self.assertIn("clippr help COMMAND", help_text)
+        self.assertIn("clippr help assemble", help_text)
+
+    def test_help_for_command_shows_detailed_usage(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = main(["help", "assemble"])
+
+        self.assertEqual(result, 0)
+        self.assertIn("usage: clippr assemble [-h] [--dry-run]", output.getvalue())
+        self.assertIn("--dry-run", output.getvalue())
 
 
 if __name__ == "__main__":
